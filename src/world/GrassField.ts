@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Road } from '../road/Road.ts';
+import { getPoiForChunk, POI_CHUNK } from './PoiRules.ts';
 import { Materials } from './Materials.ts';
 import { getFieldRegionParams } from './Composition.ts';
 
@@ -187,37 +188,57 @@ export class GrassMaterial extends THREE.MeshStandardMaterial {
         varying float vFieldHeightScale;
       ` + shader.fragmentShader;
 
+      // Soft upward-bent normal (*Ghost of Tsushima* trick) so meadows catch warm sky/sun light
+      // instead of turning pitch-black when viewed side-on.
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_begin>',
+        `#include <normal_fragment_begin>
+        vec3 upView = normalize(mat3(viewMatrix) * vec3(0.0, 1.0, 0.0));
+        normal = normalize(mix(normal, upView, 0.78));`
+      );
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <color_fragment>',
         `
         #include <color_fragment>
-        // Vertical blade gradient matching TerrainMaterial Autumn tones
-        // Base colors modulated by field region tint
-        vec3 greenRoot = vec3(0.14, 0.22, 0.08) * vFieldColorTint;
-        vec3 greenTip  = vec3(0.24, 0.34, 0.11) * vFieldColorTint;
+        // Lifted blade gradient matched to TerrainMaterial so grass melts smoothly into the ground.
+        vec3 greenRoot = vec3(0.24, 0.34, 0.14) * vFieldColorTint;
+        vec3 greenTip  = vec3(0.38, 0.48, 0.18) * vFieldColorTint;
 
-        vec3 autumnRoot = vec3(0.15, 0.22, 0.08) * vFieldColorTint;
-        vec3 autumnTip  = vec3(0.24, 0.32, 0.12) * vFieldColorTint;
-        vec3 autumnStraw = vec3(0.28, 0.31, 0.13) * vFieldColorTint;
+        vec3 autumnRoot = vec3(0.26, 0.32, 0.14) * vFieldColorTint;
+        vec3 autumnTip  = vec3(0.42, 0.44, 0.18) * vFieldColorTint;
+        vec3 autumnStraw = vec3(0.48, 0.43, 0.20) * vFieldColorTint;
 
         vec3 root = mix(greenRoot, autumnRoot, uAutumn);
-        vec3 tip  = mix(greenTip, mix(autumnTip, autumnStraw, 0.45), uAutumn);
+        vec3 tip  = mix(greenTip, mix(autumnTip, autumnStraw, 0.50), uAutumn);
 
-        // Blade gradient: dark rich soil/turf at base -> sunlit luminous tips
-        vec3 bladeCol = mix(root, tip, clamp(vGrassUv.y * 1.15, 0.0, 1.0));
+        // Blade gradient: soft terrain-matched base -> sunlit warm tips
+        vec3 bladeCol = mix(root, tip, smoothstep(0.0, 0.95, vGrassUv.y));
 
-        // Deterministic position hash for subtle natural patchiness
+        // Deterministic position hash for natural meadow patchiness
         float varHash = fract(sin(dot(vWorldGrass.xz, vec2(12.9898, 78.233))) * 43758.5453);
-        bladeCol *= 0.90 + varHash * 0.20;
+        bladeCol *= 0.88 + varHash * 0.26;
 
         diffuseColor.rgb = bladeCol;
         `
+      );
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        #if NUM_DIR_LIGHTS > 0
+          // Lightweight grass-tip Subsurface Scattering + Fresnel rim for low-sun meadows.
+          vec3 gView = normalize(vViewPosition);
+          vec3 gSun = normalize(directionalLights[0].direction);
+          float gBack = pow(clamp(dot(gView, -gSun), 0.0, 1.0), 3.0);
+          float gTip = smoothstep(0.25, 1.0, vGrassUv.y);
+          vec3 gTint = diffuseColor.rgb * mix(vec3(1.05, 1.25, 0.62), vec3(1.30, 0.88, 0.38), uAutumn);
+          reflectedLight.directDiffuse += directionalLights[0].color * gTint * gBack * gTip * 0.42;
+        #endif`
       );
     };
   }
 
   customProgramCacheKey() {
-    return 'aftermile-grass-field-v6';
+    return 'aftermile-grass-field-v8';
   }
 }
 
@@ -416,6 +437,11 @@ export class GrassField {
       }
 
       const offset = side * rawDist;
+
+      // Skip grass inside gas station aprons & crest overlook pull-offs
+      const poi = getPoiForChunk(Math.floor(Math.max(0, s) / POI_CHUNK), this.road);
+      if (poi?.kind === 'gas_station' && poi.side === side && Math.abs(s - poi.s) < 36 && rawDist < 34) continue;
+      if (poi?.kind === 'crest_overlook' && poi.side === side && Math.abs(s - poi.s) < 26 && rawDist < 24) continue;
 
       // Coastal ocean / bay check
       const w = this.road.weights(s);

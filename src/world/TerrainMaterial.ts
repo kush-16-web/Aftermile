@@ -17,14 +17,15 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
     super({ vertexColors: true, roughness: 0.94, metalness: 0.0 });
     this.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, this.uniforms);
-      shader.vertexShader = `uniform float terrainOrigin; varying vec3 vTerrainWorld; varying float vCamDist;\n` + shader.vertexShader;
+      shader.vertexShader = `uniform float terrainOrigin; varying vec3 vTerrainWorld; varying float vCamDist; varying float vTerrainSlope;\n` + shader.vertexShader;
       shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
         vTerrainWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
         vTerrainWorld.z -= terrainOrigin;
         vCamDist = length((modelViewMatrix * vec4(transformed, 1.0)).xyz);
+        vTerrainSlope = 1.0 - clamp(normalize(objectNormal).y, 0.0, 1.0);
       `);
 
-      shader.fragmentShader = `varying vec3 vTerrainWorld; varying float vCamDist;
+      shader.fragmentShader = `varying vec3 vTerrainWorld; varying float vCamDist; varying float vTerrainSlope;
         uniform float terrainAutumn, terrainSnow, terrainWet;
         float terrainHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
         float terrainNoise(vec2 p){
@@ -111,25 +112,35 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
         // Precise grassland detection: green dominant over red (rocks are neutral gray, sand is red-dominant)
         float isGrassland = smoothstep(0.005, 0.030, diffuseColor.g - diffuseColor.r);
 
-        // Autumn mode: authentic countryside grassland (muted green, olive, golden green, straw)
-        // Strictly green-dominant (G > R) to avoid orange/peach ground while preserving autumn separation
-        vec3 autumnFresh = vec3(0.18, 0.28, 0.10);   // Fresh autumn - muted green
-        vec3 autumnDry = vec3(0.25, 0.30, 0.12);    // Dry autumn - olive/gold
-        vec3 autumnWild = vec3(0.21, 0.27, 0.11);   // Wild autumn - sage
-        vec3 autumnPasture = vec3(0.23, 0.29, 0.12); // Pasture autumn - straw-green
-        vec3 autumnDeep = vec3(0.16, 0.26, 0.10);   // Deep turf
-        vec3 autumnFloor = vec3(0.14, 0.21, 0.08);  // Floor
+        // Autumn mode: richer countryside grassland with warm golden-olive variation
+        // Matches lifted GrassField roots so near grass melts seamlessly into rolling hills.
+        vec3 autumnFresh = vec3(0.22, 0.31, 0.12);   // Fresh autumn - rich sage-green
+        vec3 autumnDry = vec3(0.32, 0.33, 0.14);     // Dry autumn - warm olive-gold
+        vec3 autumnWild = vec3(0.25, 0.29, 0.12);    // Wild autumn - muted olive
+        vec3 autumnPasture = vec3(0.29, 0.33, 0.14); // Pasture autumn - straw-green
+        vec3 autumnDeep = vec3(0.15, 0.23, 0.10);    // Darker hillside grove undertone
+        vec3 autumnFloor = vec3(0.14, 0.19, 0.09);   // Rich soil/shadow floor
 
         vec3 autumnTone = mix(autumnFresh, autumnDry, uFieldWeights.y);
         autumnTone = mix(autumnTone, autumnWild, uFieldWeights.z);
         autumnTone = mix(autumnTone, autumnPasture, uFieldWeights.w);
-        autumnTone = mix(autumnTone, autumnDeep, (1.0 - turfClumps) * 0.25);
-        autumnTone = mix(autumnTone, autumnFloor, (1.0 - fineClumpTexture) * 0.18);
+        autumnTone = mix(autumnTone, autumnDeep, (1.0 - macroFields) * 0.42);
+        autumnTone = mix(autumnTone, autumnFloor, (1.0 - fineClumpTexture) * 0.22);
+
+        // Large-scale hillside patchwork (makes hills behind POIs read with natural variation)
+        float hillPatch = smoothstep(0.32, 0.72, meadowDrift);
+        autumnTone = mix(autumnTone, vec3(0.34, 0.30, 0.13), hillPatch * 0.28);
 
         vec3 autumnMeadow = autumnTone * (1.0 + turfStructure);
 
         vec3 targetMeadow = terrainAutumn > 0.01 ? autumnMeadow : meadowBase;
         diffuseColor.rgb = mix(diffuseColor.rgb, targetMeadow, isGrassland);
+
+        // Subtle slope-based exposed rock/soil breakup so ridges feel sculpted
+        // Uses vTerrainSlope from vertex shader (objectNormal.y) because normal is not declared yet in color_fragment.
+        float rockSlope = smoothstep(0.16, 0.42, vTerrainSlope);
+        vec3 slopeRock = vec3(0.30, 0.29, 0.27);
+        diffuseColor.rgb = mix(diffuseColor.rgb, slopeRock, rockSlope * 0.55);
 
         // Rain wetness darkening
         diffuseColor.rgb *= 1.0 - terrainWet * 0.22;
@@ -137,37 +148,34 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
         // Winter snow accumulation
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.82, 0.86, 0.88), terrainSnow * 0.92);
 
-        // TERRAIN DEPTH LAYERING: foreground/midground/distant separation
-        // Without atmospheric fog (next pass), use subtle color/value shifts
-        float depthNear = smoothstep(0.0, 400.0, vCamDist);
-        float depthMid = smoothstep(400.0, 2000.0, vCamDist);
-        float depthFar = smoothstep(2000.0, 8000.0, vCamDist);
+        // TERRAIN DEPTH LAYERING: crisp foreground -> moody olive midground -> cool slate-blue distant ridges
+        float depthMid = smoothstep(320.0, 1800.0, vCamDist);
+        float depthFar = smoothstep(1600.0, 6500.0, vCamDist);
+        float depthVeryFar = smoothstep(5500.0, 14000.0, vCamDist);
 
-        // Foreground (0-400m): full color fidelity, slightly warmer
-        vec3 fgTint = vec3(1.02, 1.0, 0.98);
-        // Midground (400m-2km): slight desaturation, cooler
-        vec3 mgTint = vec3(0.98, 0.99, 1.01);
-        // Distant (2km-8km): more desaturated, bluer, lighter (atmospheric perspective preview)
-        vec3 bgTint = vec3(0.94, 0.96, 1.04);
-        // Very distant (8km+): strong atmospheric preview
-        vec3 vdTint = vec3(0.90, 0.93, 1.06);
+        // Foreground (0-320m): warm, saturated
+        vec3 fgTint = vec3(1.04, 1.01, 0.96);
+        // Midground (320m-1.8km): richer darker olive band behind gas stations
+        vec3 mgTint = vec3(0.86, 0.91, 0.94);
+        // Distant (1.6km-6.5km): cool blue-slate atmospheric ridge separation
+        vec3 bgTint = vec3(0.68, 0.78, 0.96);
+        // Very distant (5.5km+): pale misty blue-grey ridge silhouettes
+        vec3 vdTint = vec3(0.74, 0.82, 1.00);
 
         vec3 depthTint = mix(fgTint, mgTint, depthMid);
         depthTint = mix(depthTint, bgTint, depthFar);
-        depthTint = mix(depthTint, vdTint, smoothstep(8000.0, 16000.0, vCamDist));
+        depthTint = mix(depthTint, vdTint, depthVeryFar);
 
-        // Apply depth tint only to grassland areas
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * depthTint, isGrassland * 0.5);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * depthTint, isGrassland * 0.75 + (1.0 - isGrassland) * 0.35);
 
-        // Additional distant value compression (distant terrain lighter)
-        float valueCompress = smoothstep(1500.0, 6000.0, vCamDist) * 0.15;
-        float luminance = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(luminance * 1.2), isGrassland * valueCompress);
+        // Gentle atmospheric haze lift for far mountain bands (value framing)
+        float hazeLift = smoothstep(2200.0, 9000.0, vCamDist) * 0.14;
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.46, 0.54, 0.66), hazeLift);
       `);
     };
   }
 
   customProgramCacheKey() {
-    return 'aftermile-terrain-v9';
+    return 'aftermile-terrain-v11';
   }
 }

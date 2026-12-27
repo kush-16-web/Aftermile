@@ -1,6 +1,7 @@
 import { hash, lerp, mod, smooth } from '../core/math.ts';
 import { REGION_SPAN, routeProfile } from './RouteProfile.ts';
 import { coastPoint, landscapeHeight, landscapePoint, shoreDistance } from './Landscape.ts';
+import { getPoiForChunk, nextGasStationS, POI_CHUNK } from '../world/PoiRules.ts';
 
 export type Biome = 'coast' | 'country' | 'bridge' | 'city' | 'tunnel' | 'plains';
 export const CHUNK = 160;
@@ -51,8 +52,8 @@ export class Road {
   isTunnel(_s: number) { return false; }
   hasGuardrail(s: number, side: -1 | 1): boolean {
     if (this.isBridge(s) || this.isTunnel(s)) return true;
-    const station = this.station(s - 50);
-    if (Math.abs(station - s) < 65 && side === 1) return false;
+    const poi = getPoiForChunk(Math.floor(Math.max(0, s) / POI_CHUNK), this);
+    if (poi && (poi.kind === 'gas_station' || poi.kind === 'crest_overlook') && Math.abs(poi.s - s) < 42 && poi.side === side) return false;
     const w = this.weights(s);
     if (side === -1 && w.coast > 0.15) return true; // Coast ocean side
     if (w.city > 0.20 || w.bridge > 0.10) return true;
@@ -68,5 +69,5 @@ export class Road {
   terrainSurface(s:number,offset:number){return landscapeHeight(this,s,offset,true);}
   coastPoint(s:number){return coastPoint(this,s);}
   shoreline(s:number){return shoreDistance(s,this.seed);}
-  station(_s: number) { return Number.POSITIVE_INFINITY; }
+  station(s: number) { return nextGasStationS(s, this); }
 }

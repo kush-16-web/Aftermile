@@ -2,10 +2,12 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { Road } from '../road/Road.ts';
+import { getPoiForChunk, isInsideGasStationRefuelZone, POI_CHUNK } from '../world/PoiRules.ts';
 import { World } from '../world/World.ts';
 import { Water } from '../world/Water.ts';
 import { AmbientLife } from '../world/AmbientLife.ts';
@@ -56,7 +58,11 @@ export class Game {
   ui: UI;
   companion: Companion;
   garage: GarageController;
+  pmrem: THREE.PMREMGenerator;
+  envRT: THREE.WebGLRenderTarget | null = null;
+  lastEnvKey = '';
   composer: EffectComposer;
+  bloom: UnrealBloomPass;
   fxaa: ShaderPass;
   screen: 'menu' | 'playing' | 'paused' = 'menu';
   modalOpen = false;
@@ -112,13 +118,24 @@ export class Game {
     this.traffic = new Traffic(this.scene, this.road);
     this.particles = new Particles(this.scene);
     this.cameras = new CameraController(this.camera, canvas, this.vehicle.config);
-    const environment = new RoomEnvironment(), pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(environment, .04).texture;
+    this.pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.pmrem.compileEquirectangularShader();
+    const environment = new RoomEnvironment();
+    this.envRT = this.pmrem.fromScene(environment, 0.04);
+    this.scene.environment = this.envRT.texture;
     this.scene.environmentIntensity = .5;
     environment.dispose();
-    pmrem.dispose();
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+    // Half-resolution HDR bloom placed BEFORE OutputPass (ACES Filmic tone mapping)
+    // High threshold keeps daylight/sky crisp while letting headlights, brake lights & signs glow.
+    this.bloom = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(1, Math.floor(window.innerWidth * 0.5)), Math.max(1, Math.floor(window.innerHeight * 0.5))),
+      0.22, // strength
+      0.35, // radius
+      0.92, // threshold
+    );
+    this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
     this.fxaa = new ShaderPass(FXAAShader);
     this.composer.addPass(this.fxaa);
@@ -315,18 +332,48 @@ export class Game {
     }
     this.settings.save();
   }
+  /** Re-bake lightweight sky-matched IBL only when time/weather meaningfully changes. */
+  private refreshSkyEnvironment(cloud: number, snow: number) {
+    const uTop = this.sky.skyMaterial.uniforms.uTop.value as THREE.Color;
+    const uHorizon = this.sky.skyMaterial.uniforms.uHorizon.value as THREE.Color;
+    const key = `${Math.round(this.sky.hour * 4)}:${Math.round(cloud * 8)}:${Math.round(snow * 8)}:${uTop.getHexString()}:${uHorizon.getHexString()}`;
+    if (key === this.lastEnvKey) return;
+    this.lastEnvKey = key;
+
+    const envScene = new THREE.Scene();
+    const skyGeo = new THREE.SphereGeometry(12, 16, 10);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      uniforms: {
+        top: { value: uTop.clone() },
+        horizon: { value: uHorizon.clone() },
+        ground: { value: new THREE.Color(0x1f241c).lerp(new THREE.Color(0xcbd5e1), snow * 0.7).lerp(new THREE.Color(0x090d14), this.sky.night * 0.85) },
+      },
+      vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+      fragmentShader: 'uniform vec3 top, horizon, ground; varying vec3 vDir; void main(){ float h = vDir.y; vec3 col = h >= 0.0 ? mix(horizon, top, pow(h, 0.55)) : mix(horizon, ground, pow(-h, 0.45)); gl_FragColor = vec4(col, 1.0); }',
+    });
+    envScene.add(new THREE.Mesh(skyGeo, skyMat));
+
+    const prev = this.envRT;
+    this.envRT = this.pmrem.fromScene(envScene, 0.035);
+    this.scene.environment = this.envRT.texture;
+    skyGeo.dispose();
+    skyMat.dispose();
+    prev?.dispose();
+  }
   applyGraphics() {
     const s=this.settings.data;
     this.world.vegetation=s.vegetation;this.world.range=s.quality==='low'?6:s.quality==='ultra'?10:8;
     this.renderer.shadowMap.enabled=s.shadows>0;this.sky.sun.castShadow=s.shadows>0;
     const size=[0,1024,2048,4096][s.shadows];
     if(size&&this.sky.sun.shadow.mapSize.x!==size){this.sky.sun.shadow.mapSize.set(size,size);this.sky.sun.shadow.map?.dispose();this.sky.sun.shadow.map=null;}
-    this.fxaa.enabled=s.antialias;document.body.dataset.theme=s.theme;this.resize();
+    this.fxaa.enabled=s.antialias;this.bloom.enabled=s.quality!=='low';document.body.dataset.theme=s.theme;this.resize();
   }
   resize() {
     const width=window.innerWidth,height=window.innerHeight,s=this.settings.data;
     const ratio=s.theme==='retro'?.6:Math.min(window.devicePixelRatio||1,1.5)*s.resolution;
     this.renderer.setPixelRatio(ratio);this.renderer.setSize(width,height,false);this.composer.setPixelRatio(ratio);this.composer.setSize(width,height);
+    this.bloom.resolution.set(Math.max(1,Math.floor(width*0.5)),Math.max(1,Math.floor(height*0.5)));
     this.camera.aspect=width/height;this.camera.updateProjectionMatrix();this.fxaa.material.uniforms.resolution.value.set(1/(width*ratio),1/(height*ratio));
   }
   persist() {this.settings.stats.total+=Math.max(0,this.car.distance-this.lastSavedDistance);this.lastSavedDistance=this.car.distance;this.settings.stats.best=Math.max(this.settings.stats.best,this.car.distance);this.settings.save();}
@@ -357,7 +404,16 @@ export class Game {
       this.debugCockpitQuat.copy(this.camera.quaternion);
     }
     const inTunnel=this.road.isTunnel(this.car.s);
+    const activeFuelStation = isInsideGasStationRefuelZone(this.car.s, this.car.offset, this.road);
+    const canRefuelNow = Boolean(activeFuelStation) && Math.abs(this.car.speed) < 3.5;
+    if (canRefuelNow && this.car.fuel < 100 && moving) {
+      this.car.fuel = Math.min(100, this.car.fuel + dt * 22);
+      this.car.refueling = true;
+    } else if (!canRefuelNow) {
+      this.car.refueling = false;
+    }
     this.sky.update(moving?dt:0,this.cinematicTime,this.camera,this.position,w,s.timeMode,s.hour,this.weather.mode==='live'?this.weather.city?.timezone:undefined,s.reducedFlashes,this.weather.mode,s.environmentTime);
+    this.refreshSkyEnvironment(w.cloud, w.snow);
     const sunDir = this.sky.sun.position.clone().sub(this.position).normalize();
     this.water.update(this.cinematicTime,this.position.z,this.sky.night,w.cloud,this.scene.fog as THREE.FogExp2,w.storm,this.sky.hour,sunDir,this.car.s,origin,this.sky.skyMaterial.uniforms.uTop.value,this.sky.skyMaterial.uniforms.uHorizon.value);
     this.life.update(this.time,this.car.s,origin,this.sky.night < 0.6,w.storm > 0.4 || w.wet > 0.7);
@@ -566,7 +622,9 @@ export class Game {
       const nearbyPois: { x: number; y: number; type: string; label: string }[] = [];
       if (station > this.car.s - 40 && station < this.car.s + 350) {
         const ds = station - this.car.s;
-        const pSample = this.road.point(station, 18); // Fuel station offset
+        const stationPoi = getPoiForChunk(Math.floor(Math.max(0, station) / POI_CHUNK), this.road);
+        const stationSide = stationPoi?.kind === 'gas_station' ? stationPoi.side : 1;
+        const pSample = this.road.point(station, stationSide * 18); // Fuel station offset
         const deltaX = pSample.x - p0.x;
         const deltaZ = pSample.z - p0.z;
         const localLateral = deltaX * cosH - (-deltaZ) * sinH;
@@ -574,7 +632,7 @@ export class Game {
           x: localLateral,
           y: ds,
           type: 'fuel',
-          label: 'Horizon Fuel'
+          label: 'Aftermile Fuel'
         });
       }
 
@@ -626,7 +684,7 @@ export class Game {
         zen: this.zen,
         fps: this.fps,
         refueling: this.car.refueling,
-        canRefuel: Math.abs(this.car.s - station) < 28 && this.car.offset > 13 && this.car.offset < 33 && Math.abs(this.car.speed) < .6,
+        canRefuel: canRefuelNow,
         danger,
         damage: this.car.damage,
         clean: this.car.cleanDistance,

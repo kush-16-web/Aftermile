@@ -6,6 +6,9 @@ import { Batch } from './Batch.ts';
 import { terrainLayers } from '../road/Landscape.ts';
 import { treePlacements, vistaWeight } from './Composition.ts';
 import { WorldAssetLibrary } from './WorldAssetLibrary.ts';
+import { getPoiForChunk } from './PoiRules.ts';
+import { buildGasStationGroup } from './GasStation.ts';
+import { buildBarnLandmarkGroup, buildChevronBoard, buildCrestOverlookGroup, buildFuelAheadSign, buildMilepost, buildUtilityPole, getRoadsideShared } from './RoadsideProps.ts';
 
 export interface LeafSource {
   x:number;y:number;z:number;
@@ -360,42 +363,80 @@ export class WorldChunk {
       this.sign(signText, p(s, offset, 2.3), 3.0, 0.9, -road.heading(s), false);
     }
 
-    // 12. AFTERMILE Roadside Service Station Plaza ("HORIZON FUEL & REST")
-    const station = road.station(this.start - 55);
-    if (station >= this.start && station < this.start + CHUNK) {
-      this.patch(station - 70, station + 70, 8, 44, m.asphalt);
-      this.patch(station - 60, station + 60, 10, 42, m.concrete);
+    const poi = getPoiForChunk(index, road);
+    if (poi?.kind === 'gas_station') {
+      const station = buildGasStationGroup(poi.side, poi.variant);
+      const anchor = p(poi.s, poi.side * poi.offset, 0);
+      station.position.copy(anchor);
+      station.rotation.y = road.heading(poi.s);
+      this.group.add(station);
+    } else if (poi?.kind === 'crest_overlook') {
+      const overlook = buildCrestOverlookGroup(poi.side);
+      const anchor = p(poi.s, poi.side * poi.offset, 0);
+      overlook.position.copy(anchor);
+      overlook.rotation.y = road.heading(poi.s);
+      this.group.add(overlook);
+    } else if (poi?.kind === 'barn_landmark') {
+      const barn = buildBarnLandmarkGroup(poi.variant);
+      const ground = groundPoint(poi.s, poi.side * poi.offset);
+      barn.position.copy(ground);
+      barn.rotation.y = road.heading(poi.s) + (poi.variant * 0.42 - 0.35);
+      this.group.add(barn);
+    }
 
-      at('station-building', station + 28, 30, 3.0, 20, 6.0, 12, m.concrete);
-      at('station-shop-glass', station + 21.9, 30, 2.8, 17, 4.2, 0.12, m.glass);
-      at('station-store-door', station + 21.85, 25, 1.6, 2.2, 3.2, 0.14, m.dark);
-      at('hvac-unit-1', station + 28, 28, 6.4, 2.8, 1.1, 2.4, m.metal);
-      at('hvac-unit-2', station + 33, 32, 6.4, 3.2, 1.2, 2.6, m.metal);
-
-      at('station-canopy', station, 22, 5.2, 22, 0.55, 26, m.white);
-      at('station-canopy-lights', station, 22, 4.9, 18, 0.05, 22, m.light);
-      at('station-band', station - 11.1, 22, 5.2, 22, 0.6, 0.15, m.cyan);
-
-      for (const s of [station - 8, station + 8]) {
-        for (const o of [15, 29]) {
-          at('station-column', s, o, 2.5, 0.28, 5.0, 0.28, m.metal);
-          at('bollard-1', s - 1.2, o, 0.5, 0.15, 1.0, 0.15, m.yellow);
-          at('bollard-2', s + 1.2, o, 0.5, 0.15, 1.0, 0.15, m.yellow);
-          at('pump-island', s, o, 0.1, 1.4, 0.2, 3.2, m.concrete);
-          at('pump', s, o, 1.1, 0.75, 2.0, 0.65, m.white);
-          at('pump-screen', s - 0.38, o, 1.45, 0.5, 0.45, 0.02, m.cyan);
+    // Selective rural utility pole runs (every ~1.6 km for ~640 m stretches)
+    if (index >= 4 && (index % 10) < 4 && poi?.kind !== 'gas_station') {
+      const poleSide: -1 | 1 = (Math.floor(index / 10) % 2 === 0) ? 1 : -1;
+      const polePts: THREE.Vector3[] = [];
+      for (let s = this.start; s <= this.start + CHUNK; s += 80) {
+        if (road.isBridge(s) || road.isTunnel(s)) continue;
+        const pos = groundPoint(s, poleSide * 14.2);
+        if (s < this.start + CHUNK) {
+          const pole = buildUtilityPole();
+          pole.position.copy(pos);
+          pole.rotation.y = road.heading(s);
+          this.group.add(pole);
         }
+        polePts.push(new THREE.Vector3(pos.x, pos.y + 8.45, pos.z));
       }
+      if (polePts.length >= 2) {
+        const wireGeo = new THREE.BufferGeometry().setFromPoints(polePts);
+        this.owned.push(wireGeo);
+        this.group.add(new THREE.Line(wireGeo, getRoadsideShared().wireMat));
+      }
+    }
 
-      at('air-water-tower', station - 32, 15, 1.1, 0.8, 2.2, 0.8, m.cyan);
-      at('trash-bin-1', station - 4, 15, 0.6, 0.6, 1.2, 0.6, m.dark);
-      at('trash-bin-2', station + 4, 29, 0.6, 0.6, 1.2, 0.6, m.dark);
+    // Advance "FUEL 300 M" highway sign ~300m before any gas station
+    const aheadPoi = getPoiForChunk(index + 2, road);
+    if (aheadPoi?.kind === 'gas_station') {
+      const signS = aheadPoi.s - 300;
+      if (signS >= this.start && signS < this.start + CHUNK) {
+        const sign = buildFuelAheadSign();
+        sign.position.copy(p(signS, aheadPoi.side * 10.6, 0));
+        sign.rotation.y = road.heading(signS);
+        this.group.add(sign);
+      }
+    }
 
-      at('station-signpost', station - 45, 12, 4.5, 0.35, 9.0, 0.35, m.metal);
-      this.sign('HORIZON / FUEL & REST\nREG 1.48  PREM 1.72', p(station - 45, 12, 8.2), 7.5, 2.2, -road.heading(station), true);
-      this.sign('HORIZON REST & CAFE', p(station + 21.8, 30, 5.2), 8.5, 0.65, -road.heading(station), true);
-
-      for (const side of [13.5, 30.5]) at('fuel-zone', station, side, 0.08, 0.08, 0.03, 36, m.cyan);
+    // Roadside delineator mileposts every 40m + automatic curve chevrons on sharp bends
+    for (let s = this.start + 20; s < this.start + CHUNK; s += 40) {
+      if (road.isBridge(s) || road.isTunnel(s)) continue;
+      for (const side of [-1, 1] as const) {
+        if (poi && (poi.kind === 'gas_station' || poi.kind === 'crest_overlook') && poi.side === side && Math.abs(poi.s - s) < 42) continue;
+        if (road.hasGuardrail(s, side)) continue;
+        const mp = buildMilepost(side === 1);
+        mp.position.copy(p(s, side * 9.3, 0));
+        mp.rotation.y = road.heading(s);
+        this.group.add(mp);
+      }
+      const turn = road.heading(s + 22) - road.heading(s - 22);
+      if (Math.abs(turn) > 0.045) {
+        const outerSide: -1 | 1 = turn > 0 ? -1 : 1;
+        const chev = buildChevronBoard(turn);
+        chev.position.copy(p(s, outerSide * 10.2, 0));
+        chev.rotation.y = road.heading(s);
+        this.group.add(chev);
+      }
     }
 
     batch.build(this.group);

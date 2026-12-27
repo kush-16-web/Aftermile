@@ -186,13 +186,15 @@ export class Sky {
     this.sun = new THREE.DirectionalLight(0xfff0d0, 2.5);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
-    this.sun.shadow.camera.left = -75;
-    this.sun.shadow.camera.right = 75;
-    this.sun.shadow.camera.top = 75;
-    this.sun.shadow.camera.bottom = -75;
-    this.sun.shadow.camera.far = 380;
-    this.sun.shadow.normalBias = 0.04;
-    this.sun.shadow.bias = -0.00018;
+    // Tighter car-centered shadow frustum (76m box vs 150m): ~4x sharper ground contact shadows.
+    this.sun.shadow.camera.left = -38;
+    this.sun.shadow.camera.right = 38;
+    this.sun.shadow.camera.top = 38;
+    this.sun.shadow.camera.bottom = -38;
+    this.sun.shadow.camera.near = 10;
+    this.sun.shadow.camera.far = 260;
+    this.sun.shadow.normalBias = 0.025;
+    this.sun.shadow.bias = -0.00015;
 
     // Ambient Hemisphere Light
     this.ambient = new THREE.HemisphereLight(0xbfe0f0, 0x606550, 1.2);
@@ -337,8 +339,13 @@ export class Sky {
       ? new THREE.Vector3(0.5, 0.75, 0.25).normalize()
       : sunDir;
 
-    this.sun.position.copy(position).addScaledVector(lightDir, 130);
-    this.sun.target.position.copy(position);
+    // Texel-snap the shadow anchor so directional shadows don't shimmer as the car moves.
+    const texelWorld = (this.sun.shadow.camera.right - this.sun.shadow.camera.left) / Math.max(1, this.sun.shadow.mapSize.x);
+    const snapX = Math.round(position.x / texelWorld) * texelWorld;
+    const snapY = Math.round(position.y / texelWorld) * texelWorld;
+    const snapZ = Math.round(position.z / texelWorld) * texelWorld;
+    this.sun.target.position.set(snapX, snapY, snapZ);
+    this.sun.position.set(snapX, snapY, snapZ).addScaledVector(lightDir, 130);
 
     // In thunderstorms and heavy cloud cover, direct sun is strongly occluded while preserving ambient visibility
     const cloudAtten = clamp(1.0 - weather.cloud * 0.72 - weather.storm * 0.45 - weather.wet * 0.3, 0.05, 1.0);
